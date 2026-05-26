@@ -3,6 +3,8 @@ const fs = require('../fs-native');
 const yaml = require('yaml');
 const crypto = require('node:crypto');
 const { resolveInstalledModuleYaml } = require('../project-root');
+const { globalUserConfigPath, loadGlobalConfig } = require('../global-config');
+const { upsertTomlKey } = require('../set-overrides');
 const prompts = require('../prompts');
 
 // Load package.json for version info
@@ -82,11 +84,20 @@ class ManifestGenerator {
 
     // Write manifest files and collect their paths
     const [teamConfigPath, userConfigPath] = await this.writeCentralConfig(bmadDir, options.moduleConfigs || {});
+    // Per-module module.toml floor — shipped defaults + agent roster, read
+    // by resolve_config.py as the lowest-priority layer. Independent of the
+    // central config.toml; remains stable across user customizations.
+    const moduleTomlPaths = await this.writeModuleTomls(bmadDir);
+    // Task D: route scope:user core answers to ~/.bmad/config.user.toml.
+    // Identity persists across projects on this machine, so re-installs in
+    // other directories don't re-prompt for the same name/language.
+    await this.writeGlobalUserCore(options.moduleConfigs || {});
     const manifestFiles = [
       await this.writeMainManifest(cfgDir),
       await this.writeSkillManifest(cfgDir),
       teamConfigPath,
       userConfigPath,
+      ...moduleTomlPaths,
       await this.writeFilesManifest(cfgDir),
     ];
 
@@ -419,25 +430,47 @@ class ManifestGenerator {
   }
 
   /**
-   * Write central _bmad/config.toml with [core], [modules.<code>], [agents.<code>] tables.
-   * Install-owned. Team-scope answers → config.toml; user-scope answers → config.user.toml.
-   * Both files are regenerated on every install. User overrides live in
-   * _bmad/custom/config.toml and _bmad/custom/config.user.toml (never touched by installer).
+   * Write central _bmad/config.toml as a LEAN OVERRIDE FILE — only values
+   * the user actually changed from defaults land here. Defaults flow through
+   * the module.toml floor (written by writeModuleTomls) and the global
+   * config layer (~/.bmad/...).
+   *
+   * Specifically (Phase 1 — tasks D + F):
+   *   - [core] team-scope: emit only keys whose value differs from BOTH the
+   *     module.yaml default AND the global value (if any). Identity that
+   *     equals the global wins via the resolver chain regardless.
+   *   - [core] user-scope (user_name, communication_language): NEVER written
+   *     here. Routed to ~/.bmad/config.user.toml via writeGlobalUserCore.
+   *   - [modules.X]: emit only keys whose value differs from the module's
+   *     processed default. Skip the section entirely if all keys are default.
+   *   - [agents.X]: NEVER emitted. The roster lives in module.toml floor;
+   *     custom agents go in _bmad/custom/config.toml (never touched by us).
+   *
+   * Install-owned: both files are regenerated on every install. User
+   * overrides live in _bmad/custom/config.toml and _bmad/custom/config.user.toml
+   * (never touched by installer).
+   *
    * @returns {string[]} Paths to the written config files
    */
   async writeCentralConfig(bmadDir, moduleConfigs) {
     const teamPath = path.join(bmadDir, 'config.toml');
     const userPath = path.join(bmadDir, 'config.user.toml');
 
-    // Load each module's source module.yaml to determine scope per prompt key.
-    // Default scope is 'team' when the prompt doesn't declare one.
-    // When a module.yaml is unreadable we warn — for known official modules
-    // this means user-scoped keys (e.g. user_name) could mis-file into the
-    // team config, so the operator should notice.
+    // Load each module's source module.yaml to determine:
+    //   1. scope per prompt key (team vs user)
+    //   2. the canonical module code (for [modules.{code}] section names)
+    //   3. processed defaults per key (for delta detection)
+    //
+    // Pass 1: parse every module.yaml and capture its raw shipped defaults.
+    // We use those — NOT the user's answered moduleConfigs — to resolve
+    // cross-key placeholders like `{output_folder}`. Otherwise a user override
+    // of output_folder would make every derived default (e.g. planning_artifacts)
+    // match the user's value and get stripped from config.toml as "default",
+    // even though module.toml's floor still carries the shipped path.
     const scopeByModuleKey = {};
-    // Maps installer moduleName (may be full display name) → module code field
-    // from module.yaml, so TOML sections use [modules.<code>] not [modules.<name>].
     const codeByModuleName = {};
+    const defaultsByModuleKey = {};
+    const parsedByModule = {};
     for (const moduleName of this.updatedModules) {
       const moduleYamlPath = await resolveInstalledModuleYaml(moduleName);
       if (!moduleYamlPath) {
@@ -450,13 +483,8 @@ class ManifestGenerator {
       try {
         const parsed = yaml.parse(await fs.readFile(moduleYamlPath, 'utf8'));
         if (!parsed || typeof parsed !== 'object') continue;
+        parsedByModule[moduleName] = parsed;
         if (parsed.code) codeByModuleName[moduleName] = parsed.code;
-        scopeByModuleKey[moduleName] = {};
-        for (const [key, value] of Object.entries(parsed)) {
-          if (value && typeof value === 'object' && 'prompt' in value) {
-            scopeByModuleKey[moduleName][key] = value.scope === 'user' ? 'user' : 'team';
-          }
-        }
       } catch (error) {
         console.warn(
           `[warn] writeCentralConfig: could not parse module.yaml for '${moduleName}' (${error.message}). ` +
@@ -464,6 +492,41 @@ class ManifestGenerator {
         );
       }
     }
+
+    // Build the cross-key defaults map (same logic writeModuleTomls uses).
+    // Shipped defaults only — never user answers.
+    const crossKeyDefaults = {};
+    for (const parsed of Object.values(parsedByModule)) {
+      const raw = extractModuleDefaults(parsed);
+      for (const [key, value] of Object.entries(raw)) {
+        if (crossKeyDefaults[key] !== undefined) continue;
+        let stripped = value;
+        if (typeof stripped === 'string' && stripped.startsWith('{project-root}/')) {
+          stripped = stripped.slice('{project-root}/'.length);
+        }
+        crossKeyDefaults[key] = stripped;
+      }
+    }
+
+    // Pass 2: compute scopes and processed defaults using the symmetric map.
+    for (const [moduleName, parsed] of Object.entries(parsedByModule)) {
+      scopeByModuleKey[moduleName] = {};
+      defaultsByModuleKey[moduleName] = {};
+      for (const [key, value] of Object.entries(parsed)) {
+        if (!value || typeof value !== 'object' || !('prompt' in value)) continue;
+        scopeByModuleKey[moduleName][key] = value.scope === 'user' ? 'user' : 'team';
+        const processedDefault = computeProcessedDefault(value, crossKeyDefaults);
+        if (processedDefault !== undefined) {
+          defaultsByModuleKey[moduleName][key] = processedDefault;
+        }
+      }
+    }
+
+    // Load the global config snapshot for [core] delta detection. If a key's
+    // current value equals the global value, no need to duplicate it into the
+    // project file — the resolver finds it globally.
+    const globalSnapshot = await loadGlobalConfig().catch(() => ({ merged: {} }));
+    const globalCore = (globalSnapshot.merged && globalSnapshot.merged.core) || {};
 
     // Core keys are always known (core module.yaml is built-in). These are
     // the only keys allowed in [core]; they must be stripped from every
@@ -492,6 +555,23 @@ class ManifestGenerator {
         }
       }
       return { team, user };
+    };
+
+    // Drop entries whose value equals an already-known default. Tasks F + D
+    // both want config.toml to be a *delta* file — anything that matches
+    // either the module.yaml default or the global config gets resolved
+    // through the layer chain at read time, so writing it here is dead weight.
+    const stripDefaults = (entries, perKeyDefaults = {}, fallbackDefaults = {}) => {
+      const result = {};
+      for (const [key, value] of Object.entries(entries)) {
+        const moduleDefault = perKeyDefaults[key];
+        const fallbackDefault = fallbackDefaults[key];
+        const isDefault =
+          (moduleDefault !== undefined && deepEqualScalar(moduleDefault, value)) ||
+          (fallbackDefault !== undefined && deepEqualScalar(fallbackDefault, value));
+        if (!isDefault) result[key] = value;
+      }
+      return result;
     };
 
     const teamHeader = [
@@ -526,9 +606,10 @@ class ManifestGenerator {
     const teamLines = [...teamHeader];
     const userLines = [...userHeader];
 
-    // [core] — split into team and user
+    // [core] team — emit only deltas from module.yaml default AND global value.
     const coreConfig = moduleConfigs.core || {};
-    const { team: coreTeam, user: coreUser } = partition('core', coreConfig);
+    const { team: coreTeamRaw } = partition('core', coreConfig);
+    const coreTeam = stripDefaults(coreTeamRaw, defaultsByModuleKey.core || {}, globalCore);
     if (Object.keys(coreTeam).length > 0) {
       teamLines.push('[core]');
       for (const [key, value] of Object.entries(coreTeam)) {
@@ -536,28 +617,24 @@ class ManifestGenerator {
       }
       teamLines.push('');
     }
-    if (Object.keys(coreUser).length > 0) {
-      userLines.push('[core]');
-      for (const [key, value] of Object.entries(coreUser)) {
-        userLines.push(`${key} = ${formatTomlValue(value)}`);
-      }
-      userLines.push('');
-    }
+    // [core] user-scope: never written to the project user.toml. Task D routes
+    // these to ~/.bmad/config.user.toml via writeGlobalUserCore (called by
+    // generateManifests after this method returns). config.user.toml stays
+    // empty unless the user has manually pinned a per-project override.
 
-    // [modules.<code>] — split per module
+    // [modules.<code>] — emit only deltas; skip section if no deltas.
     for (const moduleName of this.updatedModules) {
       if (moduleName === 'core') continue;
       const cfg = moduleConfigs[moduleName];
       if (!cfg || Object.keys(cfg).length === 0) continue;
-      // Use the module's code field from module.yaml as the TOML key so the
-      // section is [modules.mdo] not [modules.MDO: Maxio DevOps Operations].
       const sectionKey = codeByModuleName[moduleName] || moduleName;
-      // Only filter out spread-from-core pollution when we actually know
-      // this module's prompt schema. For external/marketplace modules whose
-      // module.yaml isn't in the src tree, fall through as all-team so we
-      // don't drop their real answers.
       const haveSchema = Object.keys(scopeByModuleKey[moduleName] || {}).length > 0;
-      const { team: modTeam, user: modUser } = partition(moduleName, cfg, haveSchema);
+      const { team: modTeamRaw, user: modUserRaw } = partition(moduleName, cfg, haveSchema);
+
+      const moduleDefaults = defaultsByModuleKey[moduleName] || {};
+      const modTeam = stripDefaults(modTeamRaw, moduleDefaults);
+      const modUser = stripDefaults(modUserRaw, moduleDefaults);
+
       if (Object.keys(modTeam).length > 0) {
         teamLines.push(`[modules.${sectionKey}]`);
         for (const [key, value] of Object.entries(modTeam)) {
@@ -574,49 +651,208 @@ class ManifestGenerator {
       }
     }
 
-    // [agents.<code>] — always team (agent roster is organizational).
-    // Freshly collected agents come from module.yaml this run. If a module
-    // was preserved (e.g. during quickUpdate when its source isn't available),
-    // its module.yaml wasn't read — so its agents aren't in `this.agents` and
-    // would silently disappear from the roster. Preserve those existing
-    // [agents.*] blocks verbatim from the prior config.toml.
-    const freshAgentCodes = new Set(this.agents.map((a) => a.code));
-    const contributingModules = new Set(this.agents.map((a) => a.module));
-    const preservedModules = this.updatedModules.filter((m) => !contributingModules.has(m));
-    const preservedBlocks = [];
-    if (preservedModules.length > 0 && (await fs.pathExists(teamPath))) {
-      try {
-        const prev = await fs.readFile(teamPath, 'utf8');
-        for (const block of extractAgentBlocks(prev)) {
-          if (freshAgentCodes.has(block.code)) continue;
-          if (block.module && preservedModules.includes(block.module)) {
-            preservedBlocks.push(block.body);
-          }
-        }
-      } catch (error) {
-        console.warn(`[warn] writeCentralConfig: could not read prior config.toml to preserve agents: ${error.message}`);
-      }
-    }
-
-    for (const agent of this.agents) {
-      const agentLines = [`[agents.${agent.code}]`, `module = ${formatTomlValue(agent.module)}`, `team = ${formatTomlValue(agent.team)}`];
-      if (agent.name) agentLines.push(`name = ${formatTomlValue(agent.name)}`);
-      if (agent.title) agentLines.push(`title = ${formatTomlValue(agent.title)}`);
-      if (agent.icon) agentLines.push(`icon = ${formatTomlValue(agent.icon)}`);
-      if (agent.description) agentLines.push(`description = ${formatTomlValue(agent.description)}`);
-      agentLines.push('');
-      teamLines.push(...agentLines);
-    }
-
-    for (const body of preservedBlocks) {
-      teamLines.push(body, '');
-    }
+    // [agents.<code>] — intentionally NOT emitted (Task F). The roster lives
+    // in the per-module module.toml floor. Users who want to override or
+    // add agents per-project edit _bmad/custom/config.toml; that file is
+    // never touched by the installer.
 
     const teamContent = teamLines.join('\n').replace(/\n+$/, '\n');
     const userContent = userLines.join('\n').replace(/\n+$/, '\n');
     await fs.writeFile(teamPath, teamContent);
     await fs.writeFile(userPath, userContent);
     return [teamPath, userPath];
+  }
+
+  /**
+   * Write scope:user core values to ~/.bmad/config.user.toml (Task D).
+   * Merge-preserves any existing global content the user hand-edited.
+   *
+   * Why a global write step at all? Identity values (user_name,
+   * communication_language) are properties of the human, not the project.
+   * Asking them at every install is friction. Phase 1 stores them globally
+   * so they're answered once per machine.
+   *
+   * @param {object} moduleConfigs - the fully-resolved moduleConfigs map
+   * @returns {Promise<string|null>} the path written, or null if no values
+   */
+  async writeGlobalUserCore(moduleConfigs) {
+    const coreScopes = {};
+    // We need core's module.yaml scope map. Build it lazily here so this
+    // method is callable without re-doing the writeCentralConfig setup.
+    const coreYamlPath = await resolveInstalledModuleYaml('core');
+    if (!coreYamlPath) return null;
+    try {
+      const parsed = yaml.parse(await fs.readFile(coreYamlPath, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        for (const [key, value] of Object.entries(parsed)) {
+          if (value && typeof value === 'object' && 'prompt' in value) {
+            coreScopes[key] = value.scope === 'user' ? 'user' : 'team';
+          }
+        }
+      }
+    } catch {
+      return null;
+    }
+
+    const userScopeValues = {};
+    for (const [key, value] of Object.entries(moduleConfigs.core || {})) {
+      if (coreScopes[key] === 'user' && value !== undefined && value !== null && value !== '') {
+        userScopeValues[key] = value;
+      }
+    }
+    if (Object.keys(userScopeValues).length === 0) return null;
+
+    const globalPath = globalUserConfigPath();
+    await fs.ensureDir(path.dirname(globalPath));
+
+    // Line-surgery upsert into the existing file (or a fresh one with the
+    // installer header). We only touch the [core] keys we own. Every other
+    // section, comment, and value passes through byte-for-byte — including
+    // shapes the previous round-trip parser quietly dropped (arrays,
+    // single-quoted strings, dotted/quoted keys, \uXXXX escapes, etc.).
+    let content;
+    if (await fs.pathExists(globalPath)) {
+      content = await fs.readFile(globalPath, 'utf8');
+    } else {
+      content =
+        [
+          '# ─────────────────────────────────────────────────────────────────',
+          '# Global personal BMad config — values tied to YOU as a user, not',
+          '# any specific project. Installer writes scope:user identity here',
+          '# (user_name, communication_language) so re-installs across projects',
+          "# don't re-ask the same questions.",
+          '#',
+          '# Location precedence: $BMAD_HOME if set, else ~/.bmad',
+          '# Resolver tier: lower than project-level _bmad/*.toml.',
+          '# ─────────────────────────────────────────────────────────────────',
+          '',
+        ].join('\n') + '\n';
+    }
+    for (const [key, value] of Object.entries(userScopeValues)) {
+      content = upsertTomlKey(content, '[core]', key, formatTomlValue(value));
+    }
+    await fs.writeFile(globalPath, content);
+    return globalPath;
+  }
+
+  /**
+   * Write per-module `_bmad/{module}/module.toml` files — the "module floor"
+   * read by resolve_config.py as the lowest-priority layer.
+   *
+   * Each file contains the shipped defaults for one module:
+   *   [modules.{code}]       paths and other module-shape values (from
+   *                          module.yaml question defaults, with `result:`
+   *                          template applied + cross-key placeholders like
+   *                          `{output_folder}` resolved against other modules'
+   *                          defaults at install time)
+   *   [agents.{agent-code}]  one block per agent owned by this module
+   *
+   * `{project-root}` is preserved literally — runtime substitution by skills.
+   * Other cross-key references resolve against module.yaml DEFAULTS only,
+   * not the user's actual answers. This keeps module.toml stable as a "what
+   * the module ships" snapshot independent of per-project customization.
+   * User overrides land in _bmad/config.toml above the floor.
+   *
+   * Source of truth is the authored module.yaml. This file is a build artifact
+   * — regenerated on every install, never hand-edited.
+   *
+   * @param {string} bmadDir
+   * @returns {Promise<string[]>} Paths to all written module.toml files
+   */
+  async writeModuleTomls(bmadDir) {
+    // Pass 1: parse every installed module.yaml, extract its raw defaults
+    // (just `{value}` substituted; cross-key placeholders left literal).
+    const moduleData = [];
+    for (const moduleName of this.updatedModules) {
+      const moduleYamlPath = await resolveInstalledModuleYaml(moduleName);
+      if (!moduleYamlPath) continue;
+
+      let moduleDef;
+      try {
+        moduleDef = yaml.parse(await fs.readFile(moduleYamlPath, 'utf8'));
+      } catch (error) {
+        console.warn(
+          `[warn] writeModuleTomls: could not parse module.yaml for '${moduleName}' (${error.message}). ` +
+            `Skipping module.toml for this module.`,
+        );
+        continue;
+      }
+      if (!moduleDef || typeof moduleDef !== 'object') continue;
+
+      const moduleDir = path.join(bmadDir, moduleName);
+      if (!(await fs.pathExists(moduleDir))) continue;
+
+      const moduleCode = typeof moduleDef.code === 'string' ? moduleDef.code : moduleName;
+      const rawDefaults = extractModuleDefaults(moduleDef);
+      moduleData.push({ moduleName, moduleCode, moduleDir, rawDefaults });
+    }
+
+    // Build a flat cross-key lookup map from every module's raw defaults.
+    // First-define wins (deterministic given sorted updatedModules input).
+    // Values are stripped of a leading `{project-root}/` so substitutions
+    // re-compose cleanly when consumed in a `{project-root}/{key}/...` slot
+    // — matches the installer's processResultTemplate convention.
+    const crossKeyMap = {};
+    for (const { rawDefaults } of moduleData) {
+      for (const [key, value] of Object.entries(rawDefaults)) {
+        if (crossKeyMap[key] !== undefined) continue;
+        let stripped = value;
+        if (typeof stripped === 'string' && stripped.startsWith('{project-root}/')) {
+          stripped = stripped.slice('{project-root}/'.length);
+        }
+        crossKeyMap[key] = stripped;
+      }
+    }
+
+    // Pass 2: resolve cross-key placeholders in each module's defaults and
+    // write the final module.toml file.
+    const written = [];
+    for (const { moduleName, moduleCode, moduleDir, rawDefaults } of moduleData) {
+      const resolvedDefaults = {};
+      for (const [key, value] of Object.entries(rawDefaults)) {
+        resolvedDefaults[key] = resolveCrossKeyPlaceholders(value, crossKeyMap);
+      }
+
+      const lines = [
+        '# Module-shipped defaults. Build artifact — do not edit by hand.',
+        "# Source: this module's module.yaml (authored at source).",
+        '# Regenerated on every install.',
+        '#',
+        '# Read by _bmad/scripts/resolve_config.py as the lowest-priority',
+        '# floor of the config layer chain. Project _bmad/config.toml and',
+        '# user overrides in _bmad/custom/ sit above this and win.',
+        '',
+      ];
+
+      if (Object.keys(resolvedDefaults).length > 0) {
+        // Core's defaults belong under top-level [core] — that's where
+        // writeCentralConfig emits core deltas and where resolve_config.py
+        // consumers read core.* from. Everything else gets the per-module
+        // [modules.<code>] namespace.
+        const sectionHeader = moduleCode === 'core' ? '[core]' : `[modules.${moduleCode}]`;
+        lines.push(sectionHeader);
+        for (const [key, value] of Object.entries(resolvedDefaults)) {
+          lines.push(`${key} = ${formatTomlValue(value)}`);
+        }
+        lines.push('');
+      }
+
+      const moduleAgents = this.agents.filter((a) => a.module === moduleName);
+      for (const agent of moduleAgents) {
+        lines.push(`[agents.${agent.code}]`, `module = ${formatTomlValue(agent.module)}`, `team = ${formatTomlValue(agent.team)}`);
+        if (agent.name) lines.push(`name = ${formatTomlValue(agent.name)}`);
+        if (agent.title) lines.push(`title = ${formatTomlValue(agent.title)}`);
+        if (agent.icon) lines.push(`icon = ${formatTomlValue(agent.icon)}`);
+        if (agent.description) lines.push(`description = ${formatTomlValue(agent.description)}`);
+        lines.push('');
+      }
+
+      const outputPath = path.join(moduleDir, 'module.toml');
+      const content = lines.join('\n').replace(/\n+$/, '\n');
+      await fs.writeFile(outputPath, content);
+      written.push(outputPath);
+    }
+    return written;
   }
 
   /**
@@ -806,6 +1042,130 @@ class ManifestGenerator {
  * Handles strings (quoted + escaped), booleans, numbers, and arrays of scalars.
  * Objects are not expected at this emit path.
  */
+/**
+ * Compute the processed default value for a module.yaml question item.
+ * Resolves `{key}` cross-references against the flat `crossKeyDefaults` lookup
+ * (shipped defaults, never user answers — see writeCentralConfig comment).
+ * Used by writeCentralConfig to detect default-equal values that should NOT
+ * be re-emitted into the lean config.toml. Matches the lookup table that
+ * writeModuleTomls uses, so module.toml's floor and config.toml's delta
+ * detection agree on what "default" means.
+ *
+ * Steps:
+ *   1. Substitute {key} references against crossKeyDefaults (with leading
+ *      "{project-root}/" stripped, matching the installer's
+ *      processResultTemplate behavior).
+ *   2. Apply the result: template with {value} substituted.
+ *
+ * Returns undefined for items without a default.
+ *
+ * @param {object} item - one module.yaml question schema
+ * @param {Record<string, *>} crossKeyDefaults - flat shipped-defaults lookup
+ * @returns {*} processed default value (string/scalar) or undefined
+ */
+function computeProcessedDefault(item, crossKeyDefaults) {
+  if (!item || item.default === undefined || item.default === null) return;
+  let value = item.default;
+  if (typeof value === 'string') {
+    value = value.replaceAll(/{([^}]+)}/g, (match, refKey) => {
+      if (refKey === 'project-root' || refKey === 'value' || refKey === 'directory_name') {
+        return match;
+      }
+      const replacement = (crossKeyDefaults || {})[refKey];
+      return replacement === undefined ? match : String(replacement);
+    });
+  }
+  if (typeof item.result === 'string' && value !== undefined) {
+    return item.result.replaceAll('{value}', String(value));
+  }
+  return value;
+}
+
+/**
+ * Resolve `{key}` cross-references in a string value against a flat
+ * `{key: value}` lookup map. `{project-root}` and `{directory_name}` are
+ * preserved literal — they're runtime placeholders, substituted by the skill
+ * or resolver when the value is consumed. Unknown keys are left literal too.
+ *
+ * Used by writeModuleTomls so that module.toml's [modules.X] keys carry the
+ * same shape as the installer's resolved config (e.g.
+ * `"{project-root}/_bmad-output/planning-artifacts"`) — making the floor a
+ * drop-in for the central config when the latter omits a value as default.
+ *
+ * @param {*} value - typically a string; non-strings returned unchanged
+ * @param {Record<string, *>} crossKeyMap
+ * @returns {*}
+ */
+function resolveCrossKeyPlaceholders(value, crossKeyMap) {
+  if (typeof value !== 'string') return value;
+  return value.replaceAll(/{([^}]+)}/g, (match, key) => {
+    if (key === 'project-root' || key === 'directory_name' || key === 'value') {
+      return match;
+    }
+    const replacement = crossKeyMap[key];
+    return replacement === undefined ? match : String(replacement);
+  });
+}
+
+/**
+ * Scalar / shallow equality for delta detection. Handles strings, numbers,
+ * booleans, and arrays of scalars (the only shapes module.yaml defaults
+ * produce). Different types compare unequal.
+ */
+function deepEqualScalar(a, b) {
+  if (a === b) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false;
+    return a.every((item, i) => deepEqualScalar(item, b[i]));
+  }
+  return false;
+}
+
+/**
+ * Module.yaml top-level keys that are metadata, not question knobs. These
+ * never appear in a module's [modules.{code}] floor section.
+ */
+const MODULE_DEFAULTS_SKIP = new Set([
+  'code',
+  'name',
+  'description',
+  'default_selected',
+  'header',
+  'subheader',
+  'agents',
+  'directories',
+  'dependencies',
+  'prompt',
+]);
+
+/**
+ * Extract shipped defaults from a parsed module.yaml. For each question-style
+ * key (object with a `default` field), capture the default and apply its
+ * `result:` template with `{value}` substituted. Cross-key placeholders like
+ * `{output_folder}` are left as literal strings — see writeModuleTomls() doc
+ * for why and how that's handled in phase 1.
+ *
+ * @param {object} moduleDef - parsed module.yaml content
+ * @returns {Record<string, string|number|boolean|Array<*>>}
+ */
+function extractModuleDefaults(moduleDef) {
+  const defaults = {};
+  for (const [key, value] of Object.entries(moduleDef)) {
+    if (MODULE_DEFAULTS_SKIP.has(key)) continue;
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+    if (!('default' in value)) continue;
+
+    let resolved = value.default;
+    if (typeof value.result === 'string' && resolved !== undefined) {
+      // Apply `result:` template with `{value}` substituted by default. Leave
+      // other placeholders (`{project-root}`, `{output_folder}`, ...) literal.
+      resolved = value.result.replaceAll('{value}', String(resolved));
+    }
+    defaults[key] = resolved;
+  }
+  return defaults;
+}
+
 function formatTomlValue(value) {
   if (value === null || value === undefined) return '""';
   if (typeof value === 'boolean') return value ? 'true' : 'false';
@@ -819,41 +1179,6 @@ function formatTomlValue(value) {
     .replaceAll('\r', String.raw`\r`)
     .replaceAll('\t', String.raw`\t`);
   return `"${escaped}"`;
-}
-
-/**
- * Extract [agents.<code>] blocks from a previously-emitted config.toml.
- * We only need this for roster preservation — the file is our own controlled
- * output, so a simple line scanner is safer than adding a TOML parser
- * dependency. Each block runs from its `[agents.<code>]` header until the
- * next `[` heading or EOF; the `module = "..."` line inside drives which
- * entries we keep on the next write.
- * @returns {Array<{code: string, module: string | null, body: string}>}
- */
-function extractAgentBlocks(tomlContent) {
-  const blocks = [];
-  const lines = tomlContent.split('\n');
-  let i = 0;
-  while (i < lines.length) {
-    const header = lines[i].match(/^\[agents\.([^\]]+)]\s*$/);
-    if (!header) {
-      i++;
-      continue;
-    }
-    const code = header[1];
-    const blockLines = [lines[i]];
-    let moduleName = null;
-    i++;
-    while (i < lines.length && !lines[i].startsWith('[')) {
-      blockLines.push(lines[i]);
-      const m = lines[i].match(/^module\s*=\s*"((?:[^"\\]|\\.)*)"\s*$/);
-      if (m) moduleName = m[1];
-      i++;
-    }
-    while (blockLines.length > 1 && blockLines.at(-1) === '') blockLines.pop();
-    blocks.push({ code, module: moduleName, body: blockLines.join('\n') });
-  }
-  return blocks;
 }
 
 module.exports = { ManifestGenerator };
